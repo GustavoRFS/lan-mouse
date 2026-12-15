@@ -420,6 +420,9 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# per-monitor routing (defaults to true)
+monitor_grid_enabled = true
+
 # optional xkb layout of the virtual keyboard (wlroots emulation only), see below
 # keyboard_layout = "es"
 # keyboard_variant = ""
@@ -458,9 +461,9 @@ Where `left` can be either `left`, `right`, `top` or `bottom`.
 
 ### Per-monitor layout
 
-Open **Arrange monitors** from the main window menu to see the local displays and arrange displays from a compatible peer. Local displays start in their operating-system arrangement. Choose a peer and select **Discover displays** to request its output list over the authenticated connection. Remote displays appear as individual tiles; drag a tile to an empty cell to move it. A cell represents one display regardless of its resolution, so crossing between machines enters at the midpoint of the selected display edge instead of matching pixel offsets.
+The **Arrange monitors** switch in the General section enables per-monitor routing. Turning it off restarts Lan Mouse and returns to each device's **left**, **right**, **top**, or **bottom** direction setting. When enabled, open **Arrange monitors** from the main window menu to see the local displays and arrange displays from a compatible peer. Local displays start in their operating-system arrangement. Choose a peer and select **Discover displays** to request its output list over the authenticated connection. Remote displays appear as individual tiles; drag a tile to an empty cell to move it. A cell represents one display regardless of its resolution, so crossing between machines enters at the midpoint of the selected display edge instead of matching pixel offsets.
 
-The layout is saved in the top-level `monitor_grid` section of `config.toml` and synchronized with compatible peers. Disconnected or unplugged displays remain in the saved grid as unavailable and are not used for routing until they appear in a fresh display catalog. The existing per-client `position` setting remains available for peers without monitor-grid support; those peers keep the original left/right/top/bottom behavior.
+The enabled preference and layout are saved in `config.toml`; the layout is synchronized with compatible peers. Each fresh display catalog replaces that owner's current monitor list, keeping positions for monitors that remain and removing stale entries. A disconnected peer's saved positions remain unavailable until it reconnects and sends a fresh catalog. The existing per-client `position` setting remains available for peers without monitor-grid support and is used whenever per-monitor routing is disabled.
 
 The editor writes entries in this form; fingerprints and monitor IDs come from the authenticated peer and its display catalog:
 
@@ -481,6 +484,10 @@ position = { x = 1, y = 0 }
 ```
 
 Per-monitor capture and entry placement are supported on Windows and on Hyprland with layer-shell capture and wlroots emulation. Other capture backends continue to use the legacy directional selector.
+
+### Screen switching shortcuts
+
+In **General**, click **Next device shortcut** and press a key chord with a modifier to cycle through enabled clients in their list order. Each expanded client also has a **Switch to this device shortcut** field for a direct switch. Press Backspace to clear a binding. Shortcuts are global. Wayland registers them through the desktop's GlobalShortcuts portal; current portal versions also require the `de.feschber.LanMouse.desktop` entry to be installed so the portal can identify Lan Mouse. Switching through an edge requires the compositor to expose the wlroots virtual-pointer protocol.
 
 ### Keyboard layout when sending to a wlroots computer
 Lan Mouse forwards key *positions*, so the receiving machine decides which character each key

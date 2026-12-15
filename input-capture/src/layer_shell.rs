@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use futures_core::Stream;
 use std::{
-    collections::{HashSet, VecDeque},
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
     env,
     fmt::{self, Display},
     io::{self, ErrorKind},
@@ -43,6 +44,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+    zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+};
 
 use wayland_client::{
     Connection, Dispatch, DispatchError, EventQueue, QueueHandle, WEnum,
@@ -80,6 +85,7 @@ struct Globals {
     shm: wl_shm::WlShm,
     layer_shell: ZwlrLayerShellV1,
     xdg_output_manager: ZxdgOutputManagerV1,
+    virtual_pointer_manager: Option<ZwlrVirtualPointerManagerV1>,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +135,7 @@ struct State {
     pending_events: VecDeque<(CapturePoint, CaptureEvent)>,
     outputs: Vec<Output>,
     scroll_discrete_pending: bool,
+    virtual_pointers: HashMap<MonitorId, ZwlrVirtualPointerV1>,
 }
 
 struct Inner {
@@ -143,6 +150,155 @@ impl AsRawFd for Inner {
 }
 
 pub struct LayerShellInputCapture(AsyncFd<Inner>);
+
+thread_local! {
+    static POINTER_MOVER: RefCell<Option<LayerShellInputCapture>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn move_pointer_to_edge(point: &CapturePoint) -> Result<(), CaptureError> {
+    POINTER_MOVER.with_borrow_mut(|mover| {
+        if mover.is_none() {
+            *mover = Some(
+                LayerShellInputCapture::new()
+                    .map_err(|error| CaptureError::PointerWarp(error.to_string()))?,
+            );
+        }
+        let mover = mover.as_mut().expect("pointer mover");
+        ensure_virtual_pointers(mover)?;
+        move_pointer_inner(mover, point)
+    })
+}
+
+pub(crate) fn prepare_pointer_mover() -> Result<(), CaptureError> {
+    POINTER_MOVER.with_borrow_mut(|mover| {
+        if mover.is_none() {
+            *mover = Some(
+                LayerShellInputCapture::new()
+                    .map_err(|error| CaptureError::PointerWarp(error.to_string()))?,
+            );
+        }
+        ensure_virtual_pointers(mover.as_mut().expect("pointer mover"))
+    })
+}
+
+fn ensure_virtual_pointers(mover: &mut LayerShellInputCapture) -> Result<(), CaptureError> {
+    let inner = mover.0.get_mut();
+    inner.state.read_guard.take();
+    inner
+        .queue
+        .roundtrip(&mut inner.state)
+        .map_err(|error| CaptureError::PointerWarp(error.to_string()))?;
+    let valid_ids = inner
+        .state
+        .outputs
+        .iter()
+        .filter_map(output_geometry)
+        .map(|geometry| geometry.id)
+        .collect::<HashSet<_>>();
+    let stale_ids = inner
+        .state
+        .virtual_pointers
+        .keys()
+        .filter(|id| !valid_ids.contains(*id))
+        .cloned()
+        .collect::<Vec<_>>();
+    for id in stale_ids {
+        if let Some(pointer) = inner.state.virtual_pointers.remove(&id) {
+            pointer.destroy();
+        }
+    }
+    let manager = inner
+        .state
+        .globals
+        .virtual_pointer_manager
+        .clone()
+        .ok_or_else(|| {
+            CaptureError::PointerWarp("compositor does not expose wlr virtual pointer".into())
+        })?;
+    for output in inner.state.outputs.clone() {
+        let Some(geometry) = output_geometry(&output) else {
+            continue;
+        };
+        if inner.state.virtual_pointers.contains_key(&geometry.id) {
+            continue;
+        }
+        let pointer = manager.create_virtual_pointer_with_output(
+            Some(&inner.state.globals.seat),
+            Some(&output.wl_output),
+            &inner.state.qh,
+            (),
+        );
+        inner.state.virtual_pointers.insert(geometry.id, pointer);
+    }
+    inner
+        .queue
+        .roundtrip(&mut inner.state)
+        .map_err(|error| CaptureError::PointerWarp(error.to_string()))?;
+    Ok(())
+}
+
+fn move_pointer_inner(
+    mover: &mut LayerShellInputCapture,
+    point: &CapturePoint,
+) -> Result<(), CaptureError> {
+    let inner = mover.0.get_mut();
+    inner.state.read_guard.take();
+    inner
+        .queue
+        .roundtrip(&mut inner.state)
+        .map_err(|error| CaptureError::PointerWarp(error.to_string()))?;
+
+    let geometries = inner
+        .state
+        .outputs
+        .iter()
+        .filter_map(output_geometry)
+        .collect::<Vec<_>>();
+    let candidates = select_output_ids(&geometries, point);
+    let output_index = inner
+        .state
+        .outputs
+        .iter()
+        .position(|output| output_geometry(output).is_some_and(|g| candidates.contains(&g.id)))
+        .ok_or_else(|| {
+            CaptureError::PointerWarp("no output has the requested capture edge".into())
+        })?;
+    let output = inner.state.outputs[output_index].clone();
+    let geometry = output_geometry(&output)
+        .ok_or_else(|| CaptureError::PointerWarp("output geometry is unavailable".into()))?;
+    let pointer = inner
+        .state
+        .virtual_pointers
+        .get(&geometry.id)
+        .cloned()
+        .expect("virtual pointer");
+    let width = u32::try_from(geometry.width).unwrap_or_default();
+    let height = u32::try_from(geometry.height).unwrap_or_default();
+    if width < 3 || height < 3 {
+        return Err(CaptureError::PointerWarp(
+            "output is too small to cross its edge".into(),
+        ));
+    }
+    let (x, y, dx, dy) = match point.edge {
+        Position::Left => (1, height / 2, -2.0, 0.0),
+        Position::Right => (width - 2, height / 2, 2.0, 0.0),
+        Position::Top => (width / 2, 1, 0.0, -2.0),
+        Position::Bottom => (width / 2, height - 2, 0.0, 2.0),
+    };
+    pointer.motion_absolute(1, x, y, width, height);
+    pointer.frame();
+    inner
+        .queue
+        .roundtrip(&mut inner.state)
+        .map_err(|error| CaptureError::PointerWarp(error.to_string()))?;
+    pointer.motion(2, dx, dy);
+    pointer.frame();
+    inner
+        .queue
+        .roundtrip(&mut inner.state)
+        .map_err(|error| CaptureError::PointerWarp(error.to_string()))?;
+    Ok(())
+}
 
 struct Window {
     buffer: wl_buffer::WlBuffer,
@@ -278,6 +434,8 @@ impl LayerShellInputCapture {
         let xdg_output_manager: ZxdgOutputManagerV1 = global_list
             .bind(&qh, 1..=3, ())
             .map_err(|e| WaylandBindError::new(e, "xdg_output_manager 1..=3"))?;
+        let virtual_pointer_manager: Option<ZwlrVirtualPointerManagerV1> =
+            global_list.bind(&qh, 1..=2, ()).ok();
         let shm: wl_shm::WlShm = global_list
             .bind(&qh, 1..=1, ())
             .map_err(|e| WaylandBindError::new(e, "wl_shm"))?;
@@ -321,6 +479,7 @@ impl LayerShellInputCapture {
                 relative_pointer_manager,
                 shortcut_inhibit_manager,
                 xdg_output_manager,
+                virtual_pointer_manager,
             },
             pointer_lock: None,
             rel_pointer: None,
@@ -332,6 +491,7 @@ impl LayerShellInputCapture {
             pending_events: VecDeque::new(),
             outputs: vec![],
             scroll_discrete_pending: false,
+            virtual_pointers: HashMap::new(),
         };
 
         for global in state.global_list.contents().clone_list() {
@@ -1032,6 +1192,8 @@ delegate_noop!(State: ZwlrLayerShellV1);
 delegate_noop!(State: ZwpRelativePointerManagerV1);
 delegate_noop!(State: ZwpKeyboardShortcutsInhibitManagerV1);
 delegate_noop!(State: ZwpPointerConstraintsV1);
+delegate_noop!(State: ZwlrVirtualPointerManagerV1);
+delegate_noop!(State: ZwlrVirtualPointerV1);
 
 // ignore events
 delegate_noop!(State: ignore ZxdgOutputManagerV1);

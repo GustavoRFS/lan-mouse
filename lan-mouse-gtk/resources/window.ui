@@ -112,6 +112,32 @@
                         <property name="title" translatable="yes">General</property>
                         <child>
                           <object class="AdwActionRow">
+                            <property name="title" translatable="yes">Use Arrange Monitors</property>
+                            <property name="subtitle" translatable="yes">Off uses each device's Position setting (left, right, top, or bottom)</property>
+                            <child type="suffix">
+                              <object class="GtkSwitch" id="monitor_grid_enabled_switch">
+                                <property name="active">True</property>
+                                <property name="valign">center</property>
+                                <property name="tooltip-text" translatable="yes">Turning this off restarts Lan Mouse</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow">
+                            <property name="title" translatable="yes">Next device shortcut</property>
+                            <property name="subtitle" translatable="yes">Click the field and press a shortcut with a modifier; Backspace clears it</property>
+                            <child type="suffix">
+                              <object class="GtkEntry" id="next_screen_shortcut_entry">
+                                <property name="placeholder-text" translatable="yes">Click and press shortcut</property>
+                                <property name="width-chars">22</property>
+                                <property name="valign">center</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow">
                             <property name="title" translatable="yes">Share clipboard</property>
                             <property name="subtitle" translatable="yes">Synchronize plain text with connected devices</property>
                             <child type="suffix">

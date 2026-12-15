@@ -9,6 +9,7 @@ use crate::{
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
     file_transfer::FileTransferServer,
+    hotkey::{HotkeyAction, HotkeyBinding, HotkeyManager},
     listen::{LanMouseListener, ListenerCreationError},
     monitor_grid::{
         GridSnapshotReassembler, GridSnapshotSender, GridSnapshotUpdate, MonitorCatalogReassembler,
@@ -68,6 +69,8 @@ pub struct Service {
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
     /// (outgoing) client information
     client_manager: ClientManager,
+    hotkeys: HotkeyManager,
+    focused_client: Option<ClientHandle>,
     /// current port
     port: u16,
     /// the public key fingerprint for (D)TLS
@@ -95,6 +98,7 @@ pub struct Service {
     incoming_audio_peers: HashMap<SocketAddr, ClientHandle>,
     next_trigger_handle: u64,
     monitor_grid: Option<MonitorGrid>,
+    monitor_grid_enabled: bool,
     local_monitor_catalog: Vec<MonitorDescriptor>,
     local_capture_grid_support: Option<bool>,
     local_emulation_grid_support: Option<bool>,
@@ -131,6 +135,7 @@ impl Service {
         let public_key_fingerprint = crypto::certificate_fingerprint(&cert);
         let clipboard_sharing = config.clipboard_sharing();
         let monitor_grid = config.monitor_grid();
+        let monitor_grid_enabled = config.monitor_grid_enabled();
         let mut grid_reassembler = GridSnapshotReassembler::default();
         if let Some(grid) = monitor_grid.as_ref() {
             grid_reassembler.observe_applied(grid);
@@ -160,7 +165,10 @@ impl Service {
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
-        capture.set_monitor_grid(monitor_grid.clone(), public_key_fingerprint.clone());
+        capture.set_monitor_grid(
+            monitor_grid_enabled.then(|| monitor_grid.clone()).flatten(),
+            public_key_fingerprint.clone(),
+        );
         let audio_sender = capture.audio_sender();
         let mut audio = AudioRuntime::new();
         for (handle, client, _) in client_manager.get_client_states() {
@@ -187,6 +195,8 @@ impl Service {
             authorized_keys,
             public_key_fingerprint,
             client_manager,
+            hotkeys: HotkeyManager::new(),
+            focused_client: None,
             frontend_event_pending: Default::default(),
             port,
             pending_frontend_events: Default::default(),
@@ -201,6 +211,7 @@ impl Service {
             clipboard_sequence: 0,
             file_transfer,
             monitor_grid,
+            monitor_grid_enabled,
             local_monitor_catalog: Vec::new(),
             local_capture_grid_support: None,
             local_emulation_grid_support: None,
@@ -221,6 +232,7 @@ impl Service {
                 service.resolve(handle);
             }
         }
+        service.refresh_hotkeys();
         Ok(service)
     }
 
@@ -244,6 +256,11 @@ impl Service {
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
+                action = self.hotkeys.next_action() => {
+                    if let Some(action) = action {
+                        self.handle_hotkey(action);
+                    }
+                },
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 _ = grid_retry.tick() => self.retry_grid_snapshots(),
                 _ = self.config.changed() => self.handle_config_change(),
@@ -355,6 +372,22 @@ impl Service {
                     self.notify_frontend(FrontendEvent::ClipboardSharing(enabled));
                 }
             }
+            FrontendRequest::SetMonitorGridEnabled(enabled) => {
+                self.set_monitor_grid_enabled(enabled);
+            }
+            FrontendRequest::SetNextScreenShortcut(shortcut) => {
+                self.config.set_next_screen_shortcut(shortcut.clone());
+                self.save_config();
+                self.refresh_hotkeys();
+                self.notify_frontend(FrontendEvent::NextScreenShortcut(shortcut));
+            }
+            FrontendRequest::SetClientSwitchShortcut(handle, shortcut) => {
+                if self.client_manager.set_switch_shortcut(handle, shortcut) {
+                    self.broadcast_client(handle);
+                    self.save_config();
+                    self.refresh_hotkeys();
+                }
+            }
             FrontendRequest::ClipboardText(text) => self.share_local_clipboard_text(text),
             FrontendRequest::ClipboardImage(png_base64) => {
                 self.share_local_clipboard_image(png_base64)
@@ -375,16 +408,123 @@ impl Service {
         }
     }
 
+    fn refresh_hotkeys(&self) {
+        let mut bindings = Vec::new();
+        if let Some(shortcut) = self.config.next_screen_shortcut() {
+            bindings.push(HotkeyBinding {
+                shortcut,
+                description: "Switch to next device".to_owned(),
+                action: HotkeyAction::Next,
+            });
+        }
+        for (handle, client, _) in self.client_manager.get_client_states() {
+            if let Some(shortcut) = client.switch_shortcut {
+                if !shortcut.trim().is_empty() {
+                    let name = client
+                        .hostname
+                        .unwrap_or_else(|| format!("device {handle}"));
+                    bindings.push(HotkeyBinding {
+                        shortcut,
+                        description: format!("Switch to {name}"),
+                        action: HotkeyAction::Client(handle),
+                    });
+                }
+            }
+        }
+        self.hotkeys.replace_bindings(bindings);
+    }
+
+    fn handle_hotkey(&mut self, action: HotkeyAction) {
+        let target = match action {
+            HotkeyAction::RegistrationFailed {
+                shortcut,
+                description,
+                error,
+            } => {
+                self.notify_frontend(FrontendEvent::Error(format!(
+                    "Could not register shortcut {shortcut:?} for {description}: {error}"
+                )));
+                return;
+            }
+            HotkeyAction::Next => {
+                let active = self
+                    .client_manager
+                    .get_client_states()
+                    .into_iter()
+                    .filter_map(|(handle, _, state)| state.active.then_some(handle))
+                    .collect::<Vec<_>>();
+                if active.is_empty() {
+                    return;
+                }
+                let next = self
+                    .focused_client
+                    .and_then(|current| active.iter().position(|handle| *handle == current))
+                    .map_or(0, |index| (index + 1) % active.len());
+                active[next]
+            }
+            HotkeyAction::Client(handle) => {
+                if !self
+                    .client_manager
+                    .get_state(handle)
+                    .is_some_and(|(_, state)| state.active)
+                {
+                    log::debug!("shortcut target {handle} is not enabled");
+                    return;
+                }
+                handle
+            }
+        };
+        if self.focused_client == Some(target) {
+            return;
+        }
+        log::info!("switching to device {target} from shortcut");
+        self.capture.jump_to(target);
+    }
+
+    fn set_monitor_grid_enabled(&mut self, enabled: bool) {
+        if self.monitor_grid_enabled == enabled {
+            return;
+        }
+        self.monitor_grid_enabled = enabled;
+        if enabled {
+            if let Some(grid) = self.monitor_grid.as_ref() {
+                self.grid_reassembler.observe_applied(grid);
+            }
+        }
+        let active_grid = if enabled {
+            self.monitor_grid.clone()
+        } else {
+            self.grid_senders.clear();
+            self.incoming_grid_senders.clear();
+            self.catalog_senders.clear();
+            self.incoming_catalog_senders.clear();
+            self.catalog_reassemblers.clear();
+            self.grid_reassembler = GridSnapshotReassembler::default();
+            None
+        };
+        self.capture
+            .set_monitor_grid(active_grid, self.public_key_fingerprint.clone());
+        if enabled {
+            self.update_local_monitor_grid();
+        }
+        self.rebuild_active_client_captures();
+        self.announce_local_grid_capabilities();
+        self.save_config();
+        self.notify_frontend(FrontendEvent::MonitorGridEnabled(enabled));
+    }
+
     fn capture_points_for_client(&self, handle: ClientHandle) -> Vec<CapturePoint> {
         let Some((config, state)) = self.client_manager.get_state(handle) else {
             return Vec::new();
         };
-        if !can_route_monitor_grid(
-            self.local_capture_grid_support.unwrap_or(false),
-            self.local_emulation_grid_support.unwrap_or(false),
-            self.client_manager.supports_monitor_grid(handle),
-            self.is_authorized_grid_peer(handle),
-        ) {
+        if !self.monitor_grid_enabled
+            || !can_route_monitor_grid(
+                self.local_capture_grid_support.unwrap_or(false),
+                self.local_emulation_grid_support.unwrap_or(false),
+                self.client_manager.supports_monitor_grid(handle),
+                self.is_authorized_grid_peer(handle),
+            )
+        {
             return vec![CapturePoint::directional(capture_position(config.pos))];
         }
         let (Some(peer_fingerprint), Some(_), true) =
@@ -447,6 +587,9 @@ impl Service {
     }
 
     fn discover_monitors(&mut self, handle: ClientHandle) {
+        if !self.monitor_grid_enabled {
+            return;
+        }
         if self.client_manager.get_state(handle).is_none() {
             self.notify_frontend(FrontendEvent::NoSuchClient(handle));
             return;
@@ -455,6 +598,9 @@ impl Service {
     }
 
     fn update_monitor_grid(&mut self, proposed: MonitorGrid) {
+        if !self.monitor_grid_enabled {
+            return;
+        }
         if let Err(error) = proposed.validate() {
             self.notify_frontend(FrontendEvent::Error(format!(
                 "invalid monitor grid: {error}"
@@ -482,6 +628,9 @@ impl Service {
     }
 
     fn apply_monitor_grid(&mut self, grid: MonitorGrid, source: Option<ClientHandle>) {
+        if !self.monitor_grid_enabled {
+            return;
+        }
         self.grid_reassembler.observe_applied(&grid);
         self.monitor_grid = Some(grid.clone());
         self.capture
@@ -591,6 +740,9 @@ impl Service {
     }
 
     fn local_monitor_grid_version(&self) -> Option<u8> {
+        if !self.monitor_grid_enabled {
+            return Some(0);
+        }
         Some(
             if self.local_capture_grid_support? && self.local_emulation_grid_support? {
                 1
@@ -1052,6 +1204,7 @@ impl Service {
                 leave_hook: c.leave_cmd,
                 keyboard_layout: c.keyboard_layout,
                 audio: c.audio,
+                switch_shortcut: c.switch_shortcut,
             })
             .collect();
         self.config.set_clients(clients);
@@ -1063,12 +1216,17 @@ impl Service {
         let authorized_keys = self.authorized_keys.read().expect("lock").clone();
         self.config.set_authorized_keys(authorized_keys);
         self.config.set_clipboard_sharing(self.clipboard_sharing);
+        self.config
+            .set_monitor_grid_enabled(self.monitor_grid_enabled);
+        let next_screen_shortcut = self.config.next_screen_shortcut();
+        self.config.set_next_screen_shortcut(next_screen_shortcut);
         if let Err(e) = self.config.write_back() {
             log::warn!("failed to write config: {e}");
         }
     }
 
     fn handle_config_change(&mut self) {
+        self.focused_client = None;
         for h in self.client_manager.registered_clients() {
             self.remove_client(h);
         }
@@ -1099,14 +1257,44 @@ impl Service {
             self.file_transfer.withdraw();
         }
         self.clipboard_sharing = clipboard_sharing;
+        let monitor_grid_enabled = self.config.monitor_grid_enabled();
+        if monitor_grid_enabled != self.monitor_grid_enabled {
+            self.monitor_grid_enabled = monitor_grid_enabled;
+            if monitor_grid_enabled {
+                if let Some(grid) = self.monitor_grid.as_ref() {
+                    self.grid_reassembler.observe_applied(grid);
+                }
+            }
+            let active_grid = if monitor_grid_enabled {
+                self.monitor_grid.clone()
+            } else {
+                self.grid_senders.clear();
+                self.incoming_grid_senders.clear();
+                self.catalog_senders.clear();
+                self.incoming_catalog_senders.clear();
+                self.catalog_reassemblers.clear();
+                self.grid_reassembler = GridSnapshotReassembler::default();
+                None
+            };
+            self.capture
+                .set_monitor_grid(active_grid, self.public_key_fingerprint.clone());
+            self.rebuild_active_client_captures();
+            self.announce_local_grid_capabilities();
+        }
         let monitor_grid = self.config.monitor_grid();
         if monitor_grid != self.monitor_grid {
             if let Some(grid) = monitor_grid.as_ref() {
                 self.grid_reassembler.observe_applied(grid);
             }
             self.monitor_grid = monitor_grid.clone();
-            self.capture
-                .set_monitor_grid(monitor_grid, self.public_key_fingerprint.clone());
+            self.capture.set_monitor_grid(
+                if self.monitor_grid_enabled {
+                    monitor_grid
+                } else {
+                    None
+                },
+                self.public_key_fingerprint.clone(),
+            );
             self.rebuild_active_client_captures();
         }
         let authorized_keys = self.config.authorized_fingerprints();
@@ -1115,6 +1303,10 @@ impl Service {
             .unwrap()
             .clone_from(&authorized_keys);
         self.refresh_grid_authorization();
+        if self.monitor_grid_enabled {
+            self.update_local_monitor_grid();
+        }
+        self.refresh_hotkeys();
         self.sync_frontend();
     }
 
@@ -1270,10 +1462,14 @@ impl Service {
             }
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
+                self.focused_client = Some(handle);
                 self.spawn_hook_command(handle, HookKind::Enter);
             }
             ICaptureEvent::ClientLeft(handle) => {
                 log::info!("leaving client {handle} ...");
+                if self.focused_client == Some(handle) {
+                    self.focused_client = None;
+                }
                 self.spawn_hook_command(handle, HookKind::Leave);
             }
             ICaptureEvent::Clipboard { update_id, payload } => {
@@ -1342,29 +1538,19 @@ impl Service {
             return;
         };
 
-        let mut entries = current.entries.clone();
-        let mut changed = false;
-        for mut candidate in native_entries {
-            if entries.iter().any(|entry| {
-                entry.owner_fingerprint == self.public_key_fingerprint
-                    && entry.monitor_id == candidate.monitor_id
-            }) {
-                continue;
-            }
-            while entries
-                .iter()
-                .any(|entry| entry.position == candidate.position)
-            {
-                candidate.position.x = candidate.position.x.saturating_add(1);
-            }
-            entries.push(candidate);
-            changed = true;
-        }
+        let Ok((reconciled, changed)) =
+            current.reconcile_owner_entries(&self.public_key_fingerprint, native_entries)
+        else {
+            log::warn!("could not reconcile the local monitor catalog with the saved grid");
+            return;
+        };
         if changed {
             let revision = current.revision.saturating_add(1);
-            if let Ok(grid) =
-                MonitorGrid::new(revision, self.public_key_fingerprint.clone(), entries)
-            {
+            if let Ok(grid) = MonitorGrid::new(
+                revision,
+                self.public_key_fingerprint.clone(),
+                reconciled.entries,
+            ) {
                 self.apply_monitor_grid(grid, None);
             }
         }
@@ -1540,6 +1726,10 @@ impl Service {
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
         self.notify_frontend(FrontendEvent::ClipboardSharing(self.clipboard_sharing));
+        self.notify_frontend(FrontendEvent::MonitorGridEnabled(self.monitor_grid_enabled));
+        self.notify_frontend(FrontendEvent::NextScreenShortcut(
+            self.config.next_screen_shortcut(),
+        ));
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),

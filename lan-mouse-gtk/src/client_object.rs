@@ -20,6 +20,10 @@ impl ClientObject {
                 "keyboard-layout",
                 client.keyboard_layout.unwrap_or_default(),
             )
+            .property(
+                "switch-shortcut",
+                client.switch_shortcut.unwrap_or_default(),
+            )
             .property("active", state.active)
             .property(
                 "ips",
@@ -67,5 +71,6 @@ pub struct ClientData {
     pub peer_fingerprint: Option<String>,
     pub monitor_grid_version: u32,
     pub keyboard_layout: String,
+    pub switch_shortcut: String,
     pub audio: AudioConfig,
 }

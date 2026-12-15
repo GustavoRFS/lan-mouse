@@ -73,6 +73,8 @@ struct ConfigToml {
     keyboard_layout: Option<String>,
     keyboard_variant: Option<String>,
     monitor_grid: Option<MonitorGrid>,
+    monitor_grid_enabled: Option<bool>,
+    next_screen_shortcut: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -88,6 +90,8 @@ struct TomlClient {
     keyboard_layout: Option<String>,
     #[serde(default)]
     audio: Option<AudioConfig>,
+    #[serde(default)]
+    switch_shortcut: Option<String>,
 }
 
 impl ConfigToml {
@@ -290,6 +294,7 @@ pub struct ConfigClient {
     pub leave_hook: Option<String>,
     pub keyboard_layout: Option<String>,
     pub audio: AudioConfig,
+    pub switch_shortcut: Option<String>,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -299,6 +304,7 @@ impl From<TomlClient> for ConfigClient {
         let leave_hook = toml.leave_hook;
         let keyboard_layout = toml.keyboard_layout;
         let audio = toml.audio.unwrap_or_default();
+        let switch_shortcut = toml.switch_shortcut;
         let hostname = toml.hostname;
         let ips = HashSet::from_iter(toml.ips.into_iter().flatten());
         let port = toml.port.unwrap_or(DEFAULT_PORT);
@@ -313,6 +319,7 @@ impl From<TomlClient> for ConfigClient {
             leave_hook,
             keyboard_layout,
             audio,
+            switch_shortcut,
         }
     }
 }
@@ -335,6 +342,7 @@ impl From<ConfigClient> for TomlClient {
         let leave_hook = client.leave_hook;
         let keyboard_layout = client.keyboard_layout;
         let audio = (client.audio != AudioConfig::default()).then_some(client.audio);
+        let switch_shortcut = client.switch_shortcut;
         Self {
             hostname,
             host_name,
@@ -346,6 +354,7 @@ impl From<ConfigClient> for TomlClient {
             leave_hook,
             keyboard_layout,
             audio,
+            switch_shortcut,
         }
     }
 }
@@ -488,6 +497,25 @@ impl Config {
             .and_then(|config| config.monitor_grid.clone())
     }
 
+    pub fn monitor_grid_enabled(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|config| config.monitor_grid_enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn next_screen_shortcut(&self) -> Option<String> {
+        match self
+            .config_toml
+            .as_ref()
+            .and_then(|config| config.next_screen_shortcut.as_deref())
+        {
+            Some("") => None,
+            Some(shortcut) => Some(shortcut.to_owned()),
+            None => Some("Ctrl+Alt+Right".to_owned()),
+        }
+    }
+
     /// path to certificate
     pub fn cert_path(&self) -> &Path {
         &self.cert_path
@@ -586,6 +614,26 @@ impl Config {
         if let Some(config) = self.config_toml.as_mut() {
             config.monitor_grid = None;
         }
+    }
+
+    pub fn set_monitor_grid_enabled(&mut self, enabled: bool) {
+        if self.config_toml.is_none() {
+            self.config_toml = Some(Default::default());
+        }
+        self.config_toml
+            .as_mut()
+            .expect("config")
+            .monitor_grid_enabled = Some(enabled);
+    }
+
+    pub fn set_next_screen_shortcut(&mut self, shortcut: Option<String>) {
+        if self.config_toml.is_none() {
+            self.config_toml = Some(Default::default());
+        }
+        self.config_toml
+            .as_mut()
+            .expect("config")
+            .next_screen_shortcut = Some(shortcut.unwrap_or_default());
     }
 
     pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
     EnumDisplayDevicesW, EnumDisplaySettingsW,
@@ -18,13 +18,13 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetCursorPos,
+    GetMessageW, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
@@ -42,6 +42,7 @@ use super::{CaptureEvent, CapturePoint, display_util};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
+    jump_target: Arc<Mutex<Option<CapturePoint>>>,
     thread: Option<thread::JoinHandle<()>>,
     thread_id: u32,
 }
@@ -49,9 +50,15 @@ pub(crate) struct EventThread {
 impl EventThread {
     pub(crate) fn new(event_tx: Sender<(CapturePoint, CaptureEvent)>) -> Self {
         let request_buffer = Default::default();
-        let (thread, thread_id) = start(event_tx, Arc::clone(&request_buffer));
+        let jump_target = Default::default();
+        let (thread, thread_id) = start(
+            event_tx,
+            Arc::clone(&request_buffer),
+            Arc::clone(&jump_target),
+        );
         Self {
             request_buffer,
+            jump_target,
             thread: Some(thread),
             thread_id,
         }
@@ -59,6 +66,11 @@ impl EventThread {
 
     pub(crate) fn release_capture(&self) -> windows::core::Result<()> {
         self.signal(RequestType::Release)
+    }
+
+    pub(crate) fn jump_to(&self, point: CapturePoint) -> windows::core::Result<()> {
+        *self.jump_target.lock().unwrap() = Some(point);
+        self.signal(RequestType::JumpTo)
     }
 
     pub(crate) fn create(&self, point: CapturePoint) -> windows::core::Result<()> {
@@ -130,6 +142,7 @@ enum RequestType {
     ClientUpdate = 0,
     Release = 1,
     Exit = 2,
+    JumpTo = 3,
 }
 
 enum ClientUpdate {
@@ -329,12 +342,14 @@ fn get_msg() -> Option<MSG> {
 fn start(
     event_tx: Sender<(CapturePoint, CaptureEvent)>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
+    jump_target: Arc<Mutex<Option<CapturePoint>>>,
 ) -> (thread::JoinHandle<()>, u32) {
     /* condition variable to wait for thead id */
     let thread_id = Arc::new((Condvar::new(), Mutex::new(None)));
     let thread_id_ = Arc::clone(&thread_id);
 
-    let msg_thread = thread::spawn(|| start_routine(thread_id_, event_tx, request_buffer));
+    let msg_thread =
+        thread::spawn(|| start_routine(thread_id_, event_tx, request_buffer, jump_target));
 
     /* wait for thread to set its id */
     let (cond, thread_id) = &*thread_id;
@@ -349,6 +364,7 @@ fn start_routine(
     ready: Arc<(Condvar, Mutex<Option<u32>>)>,
     event_tx: Sender<(CapturePoint, CaptureEvent)>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
+    jump_target: Arc<Mutex<Option<CapturePoint>>>,
 ) {
     EVENT_TX.replace(Some(event_tx));
     // PostThreadMessage fails until the target thread has a message queue.
@@ -427,6 +443,23 @@ fn start_routine(
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
                     clear_active_client();
+                }
+                x if x == RequestType::JumpTo as usize => {
+                    let target = jump_target.lock().unwrap().take();
+                    if let Some(target) = target {
+                        let mut cursor = POINT::default();
+                        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                            let position = (cursor.x, cursor.y);
+                            ENTRY_POINT.replace(position);
+                            PREV_POS.replace(Some(position));
+                            ACTIVE_CLIENT.with_borrow_mut(|active| *active = Some(target.clone()));
+                            if !blocking_send_event(target, CaptureEvent::Begin) {
+                                clear_active_client();
+                            }
+                        } else {
+                            log::warn!("could not read cursor position before shortcut switch");
+                        }
+                    }
                 }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {

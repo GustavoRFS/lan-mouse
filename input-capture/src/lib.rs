@@ -227,6 +227,12 @@ impl InputCapture {
         self.capture.release().await
     }
 
+    /// Move input onto the selected capture edge to trigger its normal
+    /// begin-capture path.
+    pub async fn jump_to(&mut self, point: &CapturePoint) -> Result<(), CaptureError> {
+        self.capture.jump_to(point)
+    }
+
     /// Drain and return every key the capture has forwarded as
     /// down-but-not-up. The caller is expected to synthesize key-up
     /// events to the remote peer for each — otherwise the peer
@@ -247,6 +253,10 @@ impl InputCapture {
 
     /// creates a new [`InputCapture`]
     pub async fn new(backend: Option<Backend>) -> Result<Self, CaptureCreationError> {
+        #[cfg(all(unix, not(target_os = "macos"), layer_shell))]
+        if let Err(error) = layer_shell::prepare_pointer_mover() {
+            log::debug!("global shortcut pointer mover unavailable: {error}");
+        }
         let capture = create(backend).await?;
         Ok(Self {
             capture,
@@ -357,6 +367,20 @@ trait Capture: Stream<Item = Result<(CapturePoint, CaptureEvent), CaptureError>>
 
     /// release mouse
     async fn release(&mut self) -> Result<(), CaptureError>;
+
+    fn jump_to(&mut self, point: &CapturePoint) -> Result<(), CaptureError> {
+        #[cfg(all(unix, not(target_os = "macos"), layer_shell))]
+        {
+            return crate::layer_shell::move_pointer_to_edge(point);
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), layer_shell)))]
+        {
+            let _ = point;
+            Err(CaptureError::PointerWarp(
+                "this input capture backend cannot switch by shortcut".to_owned(),
+            ))
+        }
+    }
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;

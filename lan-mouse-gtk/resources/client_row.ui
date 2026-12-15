@@ -69,6 +69,19 @@
 				</property>
 			</object>
 		</child>
+		<child>
+			<object class="AdwActionRow">
+				<property name="title" translatable="yes">Switch to this device shortcut</property>
+				<property name="subtitle" translatable="yes">Click the field and press a shortcut with a modifier; Backspace clears it</property>
+				<child type="suffix">
+					<object class="GtkEntry" id="switch_shortcut">
+						<property name="placeholder-text" translatable="yes">Click and press shortcut</property>
+						<property name="width-chars">22</property>
+						<property name="valign">center</property>
+					</object>
+				</child>
+			</object>
+		</child>
 		<!-- keyboard layout sent to this client -->
 		<child>
 			<object class="AdwComboRow" id="keyboard_layout">

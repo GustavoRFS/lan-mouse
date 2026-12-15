@@ -10,6 +10,7 @@ mod dns;
 mod emulation;
 pub mod emulation_test;
 mod file_transfer;
+mod hotkey;
 mod keyboard_layout;
 mod listen;
 pub mod monitor_grid;

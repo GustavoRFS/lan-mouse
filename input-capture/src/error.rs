@@ -30,6 +30,8 @@ pub enum CaptureError {
     Windows(#[from] windows::core::Error),
     #[error("activation stream closed unexpectedly")]
     ActivationClosed,
+    #[error("could not move pointer for screen shortcut: {0}")]
+    PointerWarp(String),
     #[error("libei stream was closed")]
     EndOfStream,
     #[error("io error: `{0}`")]

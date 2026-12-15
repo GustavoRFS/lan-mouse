@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use input_event::MonitorId;
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,69 @@ impl MonitorGrid {
             self.entries.clone(),
         )
         .map(|_| ())
+    }
+
+    /// Replace one owner's discovered displays while keeping positions for
+    /// monitor IDs that are still present. New monitors use their proposed
+    /// positions, adjusted to avoid occupying another display's cell.
+    pub fn reconcile_owner_entries(
+        &self,
+        owner_fingerprint: &str,
+        proposed: Vec<MonitorGridEntry>,
+    ) -> Result<(Self, bool), MonitorGridError> {
+        let previous_positions = self
+            .entries
+            .iter()
+            .filter(|entry| entry.owner_fingerprint == owner_fingerprint)
+            .map(|entry| (entry.monitor_id.clone(), entry.position))
+            .collect::<HashMap<_, _>>();
+        let present_ids = proposed
+            .iter()
+            .filter(|entry| entry.owner_fingerprint == owner_fingerprint)
+            .map(|entry| entry.monitor_id.clone())
+            .collect::<HashSet<_>>();
+        let reserved_positions = previous_positions
+            .iter()
+            .filter(|(monitor_id, _)| present_ids.contains(*monitor_id))
+            .map(|(_, position)| *position)
+            .collect::<HashSet<_>>();
+        let mut entries = self
+            .entries
+            .iter()
+            .filter(|entry| entry.owner_fingerprint != owner_fingerprint)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut seen = HashSet::new();
+
+        for mut candidate in proposed {
+            if candidate.owner_fingerprint != owner_fingerprint
+                || !seen.insert(candidate.monitor_id.clone())
+            {
+                continue;
+            }
+            if let Some(position) = previous_positions.get(&candidate.monitor_id) {
+                candidate.position = *position;
+            } else {
+                while entries
+                    .iter()
+                    .any(|entry| entry.position == candidate.position)
+                    || reserved_positions.contains(&candidate.position)
+                {
+                    candidate.position.x = candidate.position.x.saturating_add(1);
+                }
+            }
+            entries.push(candidate);
+        }
+
+        entries.sort_by(|left, right| {
+            left.owner_fingerprint
+                .cmp(&right.owner_fingerprint)
+                .then_with(|| left.monitor_id.as_str().cmp(right.monitor_id.as_str()))
+        });
+
+        let changed = entries != self.entries;
+        let grid = Self::new(self.revision, self.origin_fingerprint.clone(), entries)?;
+        Ok((grid, changed))
     }
 
     pub fn neighbor(

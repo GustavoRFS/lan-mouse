@@ -73,7 +73,7 @@ impl GridEditorModel {
         Ok(())
     }
 
-    fn add_remote_catalog(
+    fn reconcile_remote_catalog(
         &mut self,
         owner: &str,
         monitors: &[MonitorDescriptor],
@@ -81,40 +81,73 @@ impl GridEditorModel {
         if owner == self.local_owner {
             return Ok(false);
         }
-        let mut entries = self.grid.entries.clone();
-        let mut changed = false;
+        let present_ids = monitors
+            .iter()
+            .map(|monitor| monitor.id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let stale_count = self
+            .grid
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.owner_fingerprint == owner && !present_ids.contains(&entry.monitor_id)
+            })
+            .count();
+        let retained_count = self.grid.entries.len().saturating_sub(stale_count);
+        let mut new_count = 0;
+        let mut occupied = self
+            .grid
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.owner_fingerprint != owner || present_ids.contains(&entry.monitor_id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut proposed = Vec::with_capacity(monitors.len());
         for monitor in monitors {
-            if entries
-                .iter()
-                .any(|entry| entry.owner_fingerprint == owner && entry.monitor_id == monitor.id)
-            {
-                continue;
-            }
-            if entries.len() == MAX_MONITOR_GRID_ENTRIES {
-                return Err(GridEditorMoveError::TooManyDisplays);
-            }
-            let x = entries
-                .iter()
-                .map(|entry| entry.position.x)
-                .max()
-                .unwrap_or(-1)
-                .checked_add(1);
-            let position = x
-                .and_then(|x| find_free_cell(&entries, GridPosition { x, y: 0 }))
-                .or_else(|| find_free_cell(&entries, GridPosition { x: 0, y: 0 }))
-                .ok_or(GridEditorMoveError::NoFreeCell)?;
-            entries.push(MonitorGridEntry {
+            let saved =
+                self.grid.entries.iter().find(|entry| {
+                    entry.owner_fingerprint == owner && entry.monitor_id == monitor.id
+                });
+            let position = if let Some(saved) = saved {
+                saved.position
+            } else {
+                if retained_count + new_count >= MAX_MONITOR_GRID_ENTRIES {
+                    return Err(GridEditorMoveError::TooManyDisplays);
+                }
+                let x = occupied
+                    .iter()
+                    .map(|entry| entry.position.x)
+                    .max()
+                    .unwrap_or(-1)
+                    .saturating_add(1);
+                let position = find_free_cell(&occupied, GridPosition { x, y: 0 })
+                    .or_else(|| find_free_cell(&occupied, GridPosition { x: 0, y: 0 }))
+                    .ok_or(GridEditorMoveError::NoFreeCell)?;
+                occupied.push(MonitorGridEntry {
+                    owner_fingerprint: owner.to_owned(),
+                    monitor_id: monitor.id.clone(),
+                    position,
+                });
+                new_count += 1;
+                position
+            };
+            proposed.push(MonitorGridEntry {
                 owner_fingerprint: owner.to_owned(),
                 monitor_id: monitor.id.clone(),
                 position,
             });
-            changed = true;
         }
+        let (grid, changed) = self
+            .grid
+            .reconcile_owner_entries(owner, proposed)
+            .map_err(|_| GridEditorMoveError::TooManyDisplays)?;
         if changed {
             self.grid = MonitorGrid::new(
-                self.grid.revision.saturating_add(1),
+                grid.revision.saturating_add(1),
                 self.local_owner.clone(),
-                entries,
+                grid.entries,
             )
             .map_err(|_| GridEditorMoveError::TooManyDisplays)?;
         }
@@ -220,7 +253,7 @@ impl MonitorGridWindow {
             .iter()
             .try_fold(false, |changed, (owner, monitors)| {
                 model
-                    .add_remote_catalog(owner, monitors)
+                    .reconcile_remote_catalog(owner, monitors)
                     .map(|added| changed || added)
             });
         data.grid = Some(model);
@@ -258,7 +291,7 @@ impl MonitorGridWindow {
             data.remote_catalogs.insert(owner.clone(), monitors.clone());
             data.grid
                 .as_mut()
-                .map(|model| model.add_remote_catalog(&owner, &monitors))
+                .map(|model| model.reconcile_remote_catalog(&owner, &monitors))
         };
         match result {
             Some(Ok(true)) => self.submit_grid_update(),

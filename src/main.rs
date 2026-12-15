@@ -188,6 +188,7 @@ fn run() -> Result<(), LanMouseError> {
                     Some(start_service()?)
                 };
                 let res = lan_mouse_gtk::run(config::local_commit());
+                let restart_requested = matches!(&res, Err(GtkError::RestartRequested));
                 if let Some(ref mut service) = service {
                     #[cfg(unix)]
                     {
@@ -198,7 +199,25 @@ fn run() -> Result<(), LanMouseError> {
                         }
                         service.wait()?;
                     }
-                    service.kill()?;
+                    #[cfg(not(unix))]
+                    {
+                        service.kill()?;
+                        service.wait()?;
+                    }
+                }
+                if restart_requested {
+                    let mut command = process::Command::new(std::env::current_exe()?);
+                    command.args(std::env::args().skip(1));
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        return Err(command.exec().into());
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        command.spawn()?;
+                        return Ok(());
+                    }
                 }
                 res?;
             }

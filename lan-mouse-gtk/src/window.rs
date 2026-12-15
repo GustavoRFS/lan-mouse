@@ -257,6 +257,24 @@ impl Window {
                         ),
                     );
                     row.connect_closure(
+                        "request-switch-shortcut-change",
+                        false,
+                        closure_local!(
+                            #[strong]
+                            window,
+                            move |row: ClientRow, shortcut: String| {
+                                if let Some(client) = window.client_by_idx(row.index() as u32) {
+                                    let shortcut = (!shortcut.trim().is_empty())
+                                        .then(|| shortcut.trim().to_owned());
+                                    window.request(FrontendRequest::SetClientSwitchShortcut(
+                                        client.handle(),
+                                        shortcut,
+                                    ));
+                                }
+                            }
+                        ),
+                    );
+                    row.connect_closure(
                         "request-audio-config",
                         false,
                         closure_local!(
@@ -377,6 +395,7 @@ impl Window {
         row.set_port(client.port);
         row.set_position(client.pos);
         row.set_keyboard_layout(client.keyboard_layout);
+        row.set_switch_shortcut(client.switch_shortcut);
         self.sync_grid_editor_peers();
         row.set_audio_config(client.audio);
     }
@@ -478,6 +497,15 @@ impl Window {
         self.request(FrontendRequest::SetClipboardSharing(enabled));
     }
 
+    fn request_monitor_grid_enabled(&self, enabled: bool) {
+        self.request(FrontendRequest::SetMonitorGridEnabled(enabled));
+    }
+
+    fn request_next_screen_shortcut(&self, shortcut: String) {
+        let shortcut = (!shortcut.trim().is_empty()).then(|| shortcut.trim().to_owned());
+        self.request(FrontendRequest::SetNextScreenShortcut(shortcut));
+    }
+
     pub(super) fn send_clipboard_text(&self, text: String) {
         self.request(FrontendRequest::ClipboardText(text));
     }
@@ -493,6 +521,31 @@ impl Window {
     pub(super) fn set_clipboard_sharing(&self, enabled: bool) {
         self.imp().clipboard_sharing.set(enabled);
         self.imp().clipboard_sharing_switch.set_active(enabled);
+    }
+
+    pub(super) fn set_monitor_grid_enabled(&self, enabled: bool) {
+        let imp = self.imp();
+        imp.monitor_grid_enabled.set(enabled);
+        imp.monitor_grid_enabled_switch.set_active(enabled);
+        if let Some(action) = self
+            .lookup_action("arrange-monitors")
+            .and_then(|action| action.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_enabled(enabled);
+        }
+        if !enabled && imp.restart_on_grid_disable.replace(false) {
+            if let Some(application) = self.application() {
+                crate::request_restart(&application);
+            } else {
+                log::error!("failed to restart after disabling the monitor grid");
+            }
+        }
+    }
+
+    pub(super) fn set_next_screen_shortcut(&self, shortcut: Option<String>) {
+        self.imp()
+            .next_screen_shortcut_entry
+            .set_text(shortcut.as_deref().unwrap_or_default());
     }
 
     fn request_client_create(&self) {

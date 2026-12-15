@@ -109,6 +109,11 @@ impl ClientRow {
             .sync_create()
             .build();
 
+        let switch_shortcut_binding = client_object
+            .bind_property("switch-shortcut", &self.imp().switch_shortcut.get(), "text")
+            .sync_create()
+            .build();
+
         // bind resolving status to spinner visibility
         let resolve_binding = client_object
             .bind_property(
@@ -140,6 +145,7 @@ impl ClientRow {
         bindings.push(subtitle_binding);
         bindings.push(position_binding);
         bindings.push(keyboard_layout_binding);
+        bindings.push(switch_shortcut_binding);
         bindings.push(resolve_binding);
         bindings.push(ip_binding);
 
@@ -178,6 +184,15 @@ impl ClientRow {
 
     pub fn set_keyboard_layout(&self, layout: Option<String>) {
         self.imp().set_keyboard_layout(layout);
+    }
+
+    pub fn set_switch_shortcut(&self, shortcut: Option<String>) {
+        self.imp()
+            .client_object
+            .borrow_mut()
+            .as_mut()
+            .expect("client object")
+            .set_property("switch-shortcut", shortcut.unwrap_or_default());
     }
 
     pub fn set_dns_state(&self, resolved: bool) {

@@ -16,6 +16,7 @@ mod macos_privacy;
 mod macos_status_item;
 mod monitor_grid_window;
 mod notify;
+mod shortcut_entry;
 mod window;
 #[cfg(windows)]
 mod windows_clipboard;
@@ -24,7 +25,13 @@ mod windows_file_offer;
 #[cfg(windows)]
 mod windows_tray;
 
-use std::{env, process, str, sync::OnceLock};
+use std::{
+    env, process, str,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use gtk::CssProvider;
 use window::Window;
@@ -62,6 +69,15 @@ use thiserror::Error;
 pub enum GtkError {
     #[error("gtk frontend exited with non zero exit code: {0}")]
     NonZeroExitCode(i32),
+    #[error("gtk frontend requested a restart")]
+    RestartRequested,
+}
+
+static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn request_restart(app: &gtk::Application) {
+    RESTART_REQUESTED.store(true, Ordering::SeqCst);
+    app.quit();
 }
 
 pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
@@ -81,9 +97,14 @@ pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
     #[cfg(not(windows))]
     let ret = gtk_main();
 
-    match ret {
-        glib::ExitCode::SUCCESS => Ok(()),
-        e => Err(GtkError::NonZeroExitCode(e.value())),
+    if ret == glib::ExitCode::SUCCESS {
+        if RESTART_REQUESTED.swap(false, Ordering::SeqCst) {
+            Err(GtkError::RestartRequested)
+        } else {
+            Ok(())
+        }
+    } else {
+        Err(GtkError::NonZeroExitCode(ret.value()))
     }
 }
 
@@ -354,6 +375,12 @@ fn build_ui(app: &Application) {
                     FrontendEvent::ClipboardSharing(enabled) => {
                         window.set_clipboard_sharing(enabled);
                         clipboard_sync.set_enabled(enabled);
+                    }
+                    FrontendEvent::MonitorGridEnabled(enabled) => {
+                        window.set_monitor_grid_enabled(enabled);
+                    }
+                    FrontendEvent::NextScreenShortcut(shortcut) => {
+                        window.set_next_screen_shortcut(shortcut);
                     }
                     FrontendEvent::ClipboardUpdate { update_id, text } => {
                         clipboard_sync.apply_remote_text(update_id, text);

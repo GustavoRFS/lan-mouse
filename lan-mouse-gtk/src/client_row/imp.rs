@@ -30,6 +30,8 @@ pub struct ClientRow {
     #[template_child]
     pub keyboard_layout: TemplateChild<ComboRow>,
     #[template_child]
+    pub switch_shortcut: TemplateChild<Entry>,
+    #[template_child]
     pub delete_row: TemplateChild<ActionRow>,
     #[template_child]
     pub delete_button: TemplateChild<gtk::Button>,
@@ -133,6 +135,17 @@ impl ObjectImpl for ClientRow {
             }
         ));
         self.keyboard_layout_change_handler.replace(Some(handler));
+        crate::shortcut_entry::install(
+            &self.switch_shortcut,
+            clone!(
+                #[weak(rename_to = row)]
+                self,
+                move |shortcut| {
+                    row.obj()
+                        .emit_by_name::<()>("request-switch-shortcut-change", &[&shortcut]);
+                }
+            ),
+        );
         let handler = self.enable_switch.connect_state_set(clone!(
             #[weak(rename_to = row)]
             self,
@@ -214,6 +227,9 @@ impl ObjectImpl for ClientRow {
                     .param_types([u32::static_type()])
                     .build(),
                 Signal::builder("request-keyboard-layout-change")
+                    .param_types([String::static_type()])
+                    .build(),
+                Signal::builder("request-switch-shortcut-change")
                     .param_types([String::static_type()])
                     .build(),
                 Signal::builder("request-audio-config").build(),

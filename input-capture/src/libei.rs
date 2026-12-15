@@ -23,7 +23,10 @@ use std::{
     os::unix::net::UnixStream,
     pin::Pin,
     rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 use tokio::{
@@ -83,6 +86,8 @@ pub struct LibeiInputCapture {
     event_rx: Receiver<(Position, CaptureEvent)>,
     notify_capture: Sender<LibeiNotifyEvent>,
     notify_release: Arc<Notify>,
+    release_complete: Arc<Notify>,
+    is_active: Arc<AtomicBool>,
     cancellation_token: CancellationToken,
     terminated: bool,
 }
@@ -239,6 +244,8 @@ impl LibeiInputCapture {
         let (event_tx, event_rx) = mpsc::channel(1);
         let (notify_capture, notify_rx) = mpsc::channel(1);
         let notify_release = Arc::new(Notify::new());
+        let release_complete = Arc::new(Notify::new());
+        let is_active = Arc::new(AtomicBool::new(false));
 
         let cancellation_token = CancellationToken::new();
 
@@ -246,6 +253,8 @@ impl LibeiInputCapture {
             input_capture_ptr,
             notify_rx,
             notify_release.clone(),
+            release_complete.clone(),
+            is_active.clone(),
             first_session,
             event_tx,
             cancellation_token.clone(),
@@ -258,6 +267,8 @@ impl LibeiInputCapture {
             capture_task,
             notify_capture,
             notify_release,
+            release_complete,
+            is_active,
             cancellation_token,
             terminated: false,
         };
@@ -270,6 +281,8 @@ async fn do_capture(
     input_capture: *const InputCapture,
     mut capture_event: Receiver<LibeiNotifyEvent>,
     notify_release: Arc<Notify>,
+    release_complete: Arc<Notify>,
+    is_active: Arc<AtomicBool>,
     session: Option<(Session<InputCapture>, BitFlags<Capabilities>)>,
     event_tx: Sender<(Position, CaptureEvent)>,
     cancellation_token: CancellationToken,
@@ -328,6 +341,8 @@ async fn do_capture(
                 &active_clients,
                 &mut next_barrier_id,
                 &notify_release,
+                &release_complete,
+                &is_active,
                 (cancel_session.clone(), cancel_update.clone()),
             );
 
@@ -371,6 +386,8 @@ async fn do_capture_session(
     active_clients: &[Position],
     next_barrier_id: &mut NonZeroU32,
     notify_release: &Notify,
+    release_complete: &Notify,
+    is_active: &AtomicBool,
     cancel: (CancellationToken, CancellationToken),
 ) -> Result<(), CaptureError> {
     let (cancel_session, cancel_update) = cancel;
@@ -442,6 +459,7 @@ async fn do_capture_session(
                         },
                     };
                     current_pos.replace(Some(pos));
+                    is_active.store(true, Ordering::Release);
 
                     // client entered => send event
                     event_tx.send((pos, CaptureEvent::Begin)).await.expect("no channel");
@@ -461,6 +479,8 @@ async fn do_capture_session(
                     }
 
                     release_capture(input_capture, session, activated, pos).await?;
+                    is_active.store(false, Ordering::Release);
+                    release_complete.notify_one();
 
                 }
                 _ = notify_release.notified() => { /* capture release -> we are not capturing anyway, so ignore */
@@ -626,7 +646,20 @@ impl LanMouseInputCapture for LibeiInputCapture {
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
-        self.notify_release.notify_waiters();
+        if !self.is_active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let completion = self.release_complete.notified();
+        tokio::pin!(completion);
+        self.notify_release.notify_one();
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut completion)
+            .await
+            .is_err()
+        {
+            return Err(CaptureError::PointerWarp(
+                "timed out waiting for Wayland input capture to release".to_owned(),
+            ));
+        }
         Ok(())
     }
 

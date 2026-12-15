@@ -46,6 +46,11 @@ impl Capture for WindowsInputCapture {
         Ok(())
     }
 
+    fn jump_to(&mut self, point: &CapturePoint) -> Result<(), CaptureError> {
+        self.event_thread.jump_to(point.clone())?;
+        Ok(())
+    }
+
     async fn terminate(&mut self) -> Result<(), CaptureError> {
         Ok(())
     }

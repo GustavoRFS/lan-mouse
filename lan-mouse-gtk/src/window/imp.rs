@@ -47,6 +47,10 @@ pub struct Window {
     #[template_child]
     pub clipboard_sharing_switch: TemplateChild<Switch>,
     #[template_child]
+    pub monitor_grid_enabled_switch: TemplateChild<Switch>,
+    #[template_child]
+    pub next_screen_shortcut_entry: TemplateChild<Entry>,
+    #[template_child]
     pub authorized_list: TemplateChild<ListBox>,
     pub clients: RefCell<Option<gio::ListStore>>,
     pub authorized: RefCell<Option<gio::ListStore>>,
@@ -55,6 +59,8 @@ pub struct Window {
     pub capture_active: Cell<bool>,
     pub emulation_active: Cell<bool>,
     pub clipboard_sharing: Cell<bool>,
+    pub monitor_grid_enabled: Cell<bool>,
+    pub restart_on_grid_disable: Cell<bool>,
     pub authorization_window: RefCell<Option<AuthorizationWindow>>,
     pub(super) monitor_grid_window: RefCell<Option<MonitorGridWindow>>,
 }
@@ -222,6 +228,26 @@ impl ObjectImpl for Window {
                     }
                 }
             });
+        self.monitor_grid_enabled
+            .set(self.monitor_grid_enabled_switch.is_active());
+        let window_weak = obj.downgrade();
+        self.monitor_grid_enabled_switch
+            .connect_active_notify(move |switch| {
+                if let Some(window) = window_weak.upgrade() {
+                    let enabled = switch.is_active();
+                    let imp = window.imp();
+                    if imp.monitor_grid_enabled.replace(enabled) != enabled {
+                        imp.restart_on_grid_disable.set(!enabled);
+                        window.request_monitor_grid_enabled(enabled);
+                    }
+                }
+            });
+        let window_weak = obj.downgrade();
+        crate::shortcut_entry::install(&self.next_screen_shortcut_entry, move |shortcut| {
+            if let Some(window) = window_weak.upgrade() {
+                window.request_next_screen_shortcut(shortcut);
+            }
+        });
         obj.setup_icon();
         obj.setup_monitor_grid_action();
         obj.setup_clients();

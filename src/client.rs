@@ -35,6 +35,7 @@ impl ClientManager {
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
             keyboard_layout: config_client.keyboard_layout,
+            switch_shortcut: config_client.switch_shortcut,
             audio: config_client.audio,
         };
         let state = ClientState {
@@ -169,6 +170,15 @@ impl ClientManager {
             return false;
         };
         config.keyboard_layout = layout;
+        true
+    }
+
+    pub fn set_switch_shortcut(&self, handle: ClientHandle, shortcut: Option<String>) -> bool {
+        let mut clients = self.clients.borrow_mut();
+        let Some((config, _)) = clients.get_mut(handle as usize) else {
+            return false;
+        };
+        config.switch_shortcut = shortcut;
         true
     }
 

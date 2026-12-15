@@ -210,6 +210,9 @@ pub struct ClientConfig {
     /// audio sharing preferences for this peer
     #[serde(default)]
     pub audio: AudioConfig,
+    /// global shortcut that switches directly to this peer
+    #[serde(default)]
+    pub switch_shortcut: Option<String>,
 }
 
 #[cfg(test)]
@@ -249,6 +252,7 @@ impl Default for ClientConfig {
             leave_cmd: None,
             keyboard_layout: None,
             audio: AudioConfig::default(),
+            switch_shortcut: None,
         }
     }
 }
@@ -328,6 +332,10 @@ pub enum FrontendEvent {
     ConnectionAttempt { fingerprint: String },
     /// persisted clipboard sharing preference
     ClipboardSharing(bool),
+    /// whether per-monitor routing is enabled on this device
+    MonitorGridEnabled(bool),
+    /// shortcut that cycles to the next configured peer
+    NextScreenShortcut(Option<String>),
     /// text clipboard update received from an authenticated peer
     ClipboardUpdate { update_id: [u8; 16], text: String },
     /// PNG clipboard update received from an authenticated peer.
@@ -423,6 +431,12 @@ pub enum FrontendRequest {
     SaveConfiguration,
     /// enable or pause clipboard sharing
     SetClipboardSharing(bool),
+    /// enable or disable per-monitor routing
+    SetMonitorGridEnabled(bool),
+    /// update the shortcut that cycles to the next configured peer
+    SetNextScreenShortcut(Option<String>),
+    /// update the shortcut that switches directly to one peer
+    SetClientSwitchShortcut(ClientHandle, Option<String>),
     /// publish a locally changed plain-text clipboard value
     ClipboardText(String),
     /// Base64-encoded PNG copied on this device.

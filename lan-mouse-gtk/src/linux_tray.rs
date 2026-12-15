@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
-use ksni::{blocking::TrayMethods, menu::StandardItem, Tray};
+use ksni::{Tray, blocking::TrayMethods, menu::StandardItem};
 
 use crate::window::Window;
 
@@ -59,9 +59,7 @@ impl Tray for LinuxTray {
             MenuItem::Separator,
             StandardItem {
                 label: "Quit Lan Mouse".into(),
-                activate: Box::new(|tray: &mut LinuxTray| {
-                    tray.send_action(TrayAction::Quit)
-                }),
+                activate: Box::new(|tray: &mut LinuxTray| tray.send_action(TrayAction::Quit)),
                 ..Default::default()
             }
             .into(),
